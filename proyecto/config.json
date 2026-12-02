@@ -1,0 +1,102 @@
+{
+  "contexto": "Clínica: programación de una cirugía",
+  "seccion": "B",
+  "variante": "B2",
+  "clave": "clave-clinica-b",
+  "campos": {
+    "op": "id_cirugia",
+    "recursos": "recursos",
+    "solicitante": "paciente"
+  },
+  "puertos": {
+    "gateway": 4000,
+    "gateway2": 4010,
+    "balanceador": 4050,
+    "orquestador": 4001
+  },
+  "servicios": [
+    {
+      "id": "pabellon",
+      "puerto": 4101,
+      "base": "/pabellones",
+      "ops": {
+        "reservar": "/apartar",
+        "liberar": "/devolver",
+        "emitir": "/autorizar",
+        "notificar": "/avisar"
+      },
+      "bd": "kv",
+      "capacidad": 4,
+      "recurso": "pabellón"
+    },
+    {
+      "id": "cirujano",
+      "puerto": 4102,
+      "base": "/cirujanos",
+      "ops": {
+        "reservar": "/apartar",
+        "liberar": "/devolver",
+        "emitir": "/autorizar",
+        "notificar": "/avisar"
+      },
+      "bd": "sql",
+      "capacidad": 3,
+      "recurso": "cirujano"
+    },
+    {
+      "id": "cama",
+      "puerto": 4103,
+      "base": "/camas",
+      "ops": {
+        "reservar": "/apartar",
+        "liberar": "/devolver",
+        "emitir": "/autorizar",
+        "notificar": "/avisar"
+      },
+      "bd": "kv",
+      "capacidad": 4,
+      "recurso": "cama"
+    }
+  ],
+  "pasos": [
+    {
+      "nombre": "apartar el pabellón",
+      "servicio": 1,
+      "accion": "reservar",
+      "compensa": "liberar"
+    },
+    {
+      "nombre": "apartar al cirujano",
+      "servicio": 2,
+      "accion": "reservar",
+      "compensa": "liberar"
+    },
+    {
+      "nombre": "apartar la cama",
+      "servicio": 0,
+      "accion": "reservar",
+      "compensa": "liberar"
+    },
+    {
+      "nombre": "autorizar la cirugía (pivote)",
+      "servicio": 1,
+      "accion": "emitir"
+    },
+    {
+      "nombre": "avisar a la familia",
+      "servicio": 2,
+      "accion": "notificar",
+      "reintentable": true
+    }
+  ],
+  "timeout_paso": 2.0,
+  "reintentos_final": 4,
+  "espera_reintento": 0.3,
+  "reintentos_comp": 30,
+  "extra": "balanceador",
+  "desfase": [
+    -0.6,
+    1.1,
+    0.4
+  ]
+}
