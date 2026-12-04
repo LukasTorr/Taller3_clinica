@@ -18,18 +18,54 @@ app = App(S['id'])
 almacen = Almacen(S['bd'], S['id'])
 
 
+def _id_valido(op):
+    return isinstance(op, str) and op.strip() != ''
+
+
+def _recursos_validos(recursos):
+    if not isinstance(recursos, list) or not (1 <= len(recursos) <= 2):
+        return False
+    for r in recursos:
+        if not isinstance(r, str) or r.strip() == '':
+            return False
+    # no permite duplicados
+    return len(set(recursos)) == len(recursos)
+
+
 def reservar(op, recursos):
     """Reserva 1 cupo de CADA recurso de la lista, todo o nada. recursos: lista de 1 o 2 nombres.
     Respuestas:  200 {'estado': 'RESERVADO'}  |  409 sin_cupo  |  409 op_liberada"""
-    # Lee el registro de la operacion (almacen.leer_op). Si ya existe, responde lo mismo que antes
-    # (idempotencia): RESERVADO/EMITIDO/NOTIFICADO -> 200 con ese estado; LIBERADO -> 409 op_liberada;
-    # RECHAZADO -> 409 sin_cupo.  Una operacion se procesa UNA sola vez aunque llegue repetida.
-    # Si no existe: lee el cupo de cada recurso (almacen.leer_cupo(recurso, S['capacidad'])).
-    # Si alguno esta en 0 -> guarda la operacion como RECHAZADO y responde 409 sin_cupo.
-    # Si todos tienen cupo -> baja 1 a cada uno (guardar_cupo), guarda RESERVADO con la lista
-    # de recursos y responde 200.   TODO eso debe ocurrir dentro de con_bloqueos(...) con una clave
-    # por recurso y una por operacion, para que dos peticiones no se pisen entre el leer y el guardar.
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op) or not _recursos_validos(recursos):
+        return error(400, 'solicitud_invalida', 'id_cirugia o recursos invalidos')
+
+    # Quita duplicados por seguridad y usa lista limpia para operar.
+    recursos_limpios = list(dict.fromkeys(recursos))
+    claves = list(recursos_limpios) + ['op:' + op]
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is not None:
+            estado = actual.get('estado')
+            if estado == 'LIBERADO':
+                return error(409, 'op_liberada', 'la operacion ya fue liberada')
+            if estado in ('RESERVADO', 'EMITIDO', 'NOTIFICADO'):
+                # Idempotencia: no se vuelven a descontar cupos.
+                return 200, {'estado': 'RESERVADO'}
+
+        # Verifica cupo de todos antes de descontar (todo o nada).
+        for recurso in recursos_limpios:
+            cupo = almacen.leer_cupo(recurso, S['capacidad'])
+            if cupo < 1:
+                return error(409, 'sin_cupo', 'no hay cupo para ' + recurso)
+
+        for recurso in recursos_limpios:
+            cupo = almacen.leer_cupo(recurso, S['capacidad'])
+            almacen.guardar_cupo(recurso, cupo - 1)
+
+        almacen.guardar_op(op, {'estado': 'RESERVADO', 'recursos': recursos_limpios})
+        return 200, {'estado': 'RESERVADO'}
+
+    return con_bloqueos(claves, trabajo)
 
 
 def liberar(op, recursos):
@@ -66,14 +102,15 @@ def _registrar(accion, funcion):
     def manejador(s):
         c = s.cuerpo or {}
         op, recursos = c.get(CAMPO_OP), c.get(CAMPO_REC)
-        if not isinstance(op, str) or not op:
-            return error(400, 'falta_' + CAMPO_OP, 'falta el campo ' + CAMPO_OP)
-        if accion == 'reservar' and (not isinstance(recursos, list) or not 1 <= len(recursos) <= 2
-                                     or len(set(recursos)) != len(recursos)
-                                     or not all(isinstance(r, str) and r for r in recursos)):
-            return error(400, 'recursos_invalidos', CAMPO_REC + ' debe ser una lista de 1 o 2 nombres distintos')
-        if not isinstance(recursos, list):
-            recursos = []
+        if accion == 'reservar':
+            # Validacion base pedida para apartar.
+            if not _id_valido(op) or not _recursos_validos(recursos):
+                return error(400, 'solicitud_invalida', 'id_cirugia o recursos invalidos')
+        else:
+            if not _id_valido(op):
+                return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+            if not isinstance(recursos, list):
+                recursos = []
         codigo, cuerpo = funcion(op, recursos)
         return codigo, cuerpo
 
