@@ -71,12 +71,50 @@ def reservar(op, recursos):
 def liberar(op, recursos):
     """Compensacion de reservar: devuelve los cupos. Debe poder repetirse sin efecto extra.
     Respuestas:  200 {'estado': 'LIBERADO'}  |  409 no_compensable (si ya se emitio)"""
-    # Si la operacion NO existe: guarda LIBERADO (asi un reservar tardio de esa misma operacion
-    # se rechaza) y responde 200.  Si esta RESERVADO: suma 1 a cada recurso que reservo, guarda
-    # LIBERADO y responde 200.  Si ya esta LIBERADO o RECHAZADO: responde 200 sin hacer nada mas.
-    # Si esta EMITIDO o NOTIFICADO: responde 409 no_compensable.
-    # Usa con_bloqueos con las mismas claves que reservar (la operacion y sus recursos).
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op):
+        return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+
+    recursos_lista = recursos if isinstance(recursos, list) else []
+
+    # Primero leemos la operacion para conocer los recursos reservados reales.
+    actual = con_bloqueos(['op:' + op], lambda: almacen.leer_op(op))
+    reservados = []
+    if actual and isinstance(actual.get('recursos'), list):
+        reservados = actual.get('recursos')
+
+    claves = list(dict.fromkeys([r for r in recursos_lista + reservados if isinstance(r, str) and r])) + ['op:' + op]
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is None:
+            # Compensacion llego antes que apartar: se marca para rechazar un apartar tardio.
+            almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': list(dict.fromkeys(recursos_lista))})
+            return 200, {'estado': 'LIBERADO'}
+
+        estado = actual.get('estado')
+        recursos_op = actual.get('recursos', [])
+        if not isinstance(recursos_op, list):
+            recursos_op = []
+
+        if estado == 'LIBERADO':
+            return 200, {'estado': 'LIBERADO'}
+
+        if estado in ('EMITIDO', 'NOTIFICADO'):
+            return error(409, 'no_compensable', 'la operacion ya no se puede compensar')
+
+        if estado == 'RESERVADO':
+            # Devuelve cupo solo una vez y marca liberado.
+            for recurso in recursos_op:
+                cupo = almacen.leer_cupo(recurso, S['capacidad'])
+                almacen.guardar_cupo(recurso, cupo + 1)
+            almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': recursos_op})
+            return 200, {'estado': 'LIBERADO'}
+
+        # Estado desconocido: se deja liberado para no bloquear compensacion.
+        almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': recursos_op})
+        return 200, {'estado': 'LIBERADO'}
+
+    return con_bloqueos(claves, trabajo)
 
 
 def emitir(op, recursos):
