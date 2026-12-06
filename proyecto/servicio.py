@@ -120,18 +120,57 @@ def liberar(op, recursos):
 def emitir(op, recursos):
     """Paso pivote: despues de esto NO hay vuelta atras. Idempotente.
     Respuestas:  200 {'estado': 'EMITIDO'}  |  409 op_liberada (si ya se habia liberado)"""
-    # Dentro de con_bloqueos(['op:' + op], ...): si la operacion esta LIBERADA responde 409 op_liberada;
-    # si ya esta EMITIDO o NOTIFICADO responde 200 {'estado': 'EMITIDO'} sin tocar nada;
-    # en otro caso la guarda como EMITIDO y responde 200.
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op):
+        return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is None:
+            recursos_op = recursos if isinstance(recursos, list) else []
+            almacen.guardar_op(op, {'estado': 'EMITIDO', 'recursos': recursos_op})
+            return 200, {'estado': 'EMITIDO'}
+
+        estado = actual.get('estado')
+        recursos_op = actual.get('recursos', [])
+        if not isinstance(recursos_op, list):
+            recursos_op = []
+
+        if estado == 'LIBERADO':
+            return error(409, 'op_liberada', 'la operacion ya fue liberada')
+        if estado in ('EMITIDO', 'NOTIFICADO'):
+            # Idempotente: ya paso el pivote.
+            return 200, {'estado': 'EMITIDO'}
+
+        almacen.guardar_op(op, {'estado': 'EMITIDO', 'recursos': recursos_op})
+        return 200, {'estado': 'EMITIDO'}
+
+    return con_bloqueos(['op:' + op], trabajo)
 
 
 def notificar(op, recursos):
     """Ultimo paso: avisar. Se puede reintentar todas las veces que haga falta (idempotente).
     Respuesta:  200 {'estado': 'NOTIFICADO'}"""
-    # Dentro de con_bloqueos(['op:' + op], ...): guarda la operacion como NOTIFICADO (conserva sus
-    # recursos) y responde 200 {'estado': 'NOTIFICADO'}. Si ya estaba NOTIFICADO no cambia nada.
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op):
+        return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is None:
+            recursos_op = recursos if isinstance(recursos, list) else []
+            almacen.guardar_op(op, {'estado': 'NOTIFICADO', 'recursos': recursos_op})
+            return 200, {'estado': 'NOTIFICADO'}
+
+        recursos_op = actual.get('recursos', [])
+        if not isinstance(recursos_op, list):
+            recursos_op = []
+
+        if actual.get('estado') == 'NOTIFICADO':
+            return 200, {'estado': 'NOTIFICADO'}
+
+        almacen.guardar_op(op, {'estado': 'NOTIFICADO', 'recursos': recursos_op})
+        return 200, {'estado': 'NOTIFICADO'}
+
+    return con_bloqueos(['op:' + op], trabajo)
 
 
 # ------------------------------------------------------------------ lo de abajo ya viene resuelto
