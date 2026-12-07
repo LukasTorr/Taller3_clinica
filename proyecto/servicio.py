@@ -75,21 +75,25 @@ def liberar(op, recursos):
         return error(400, 'solicitud_invalida', 'id_cirugia invalido')
 
     recursos_lista = recursos if isinstance(recursos, list) else []
+    recursos_lista = [r for r in recursos_lista if isinstance(r, str) and r]
 
-    # Primero leemos la operacion para conocer los recursos reservados reales.
-    actual = con_bloqueos(['op:' + op], lambda: almacen.leer_op(op))
-    reservados = []
-    if actual and isinstance(actual.get('recursos'), list):
-        reservados = actual.get('recursos')
+    # Leemos primero para conocer recursos reales y bloquearlos tambien.
+    previa = con_bloqueos(['op:' + op], lambda: almacen.leer_op(op))
+    reservados_previos = []
+    if previa and isinstance(previa.get('recursos'), list):
+        reservados_previos = previa.get('recursos')
 
-    claves = list(dict.fromkeys([r for r in recursos_lista + reservados if isinstance(r, str) and r])) + ['op:' + op]
+    claves = list(dict.fromkeys(recursos_lista + reservados_previos)) + ['op:' + op]
 
     def trabajo():
         actual = almacen.leer_op(op)
         if actual is None:
-            # Compensacion llego antes que apartar: se marca para rechazar un apartar tardio.
-            almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': list(dict.fromkeys(recursos_lista))})
-            return 200, {'estado': 'LIBERADO'}
+            # Si no existia ni en la lectura previa, la compensacion llego antes.
+            # Si aparecio entre ambas lecturas, respetamos el estado actual.
+            if previa is None:
+                almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': list(dict.fromkeys(recursos_lista))})
+                return 200, {'estado': 'LIBERADO'}
+            actual = previa
 
         estado = actual.get('estado')
         recursos_op = actual.get('recursos', [])
