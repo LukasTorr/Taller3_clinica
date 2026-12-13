@@ -82,29 +82,87 @@ def al_conectar(conexion):
 def llamar_paso(s, n, accion):
     """Ejecuta la accion ('reservar', 'liberar', 'emitir' o 'notificar') del paso n de la saga s.
     Devuelve 'OK', 'RECHAZO' o 'SIN_RESPUESTA' segun las reglas de arriba."""
-    # El servicio del paso es CFG['pasos'][n]['servicio'].  El cuerpo es
-    # {CAMPO_OP: s['op'], CAMPO_REC: [s['recursos'][min(n, 2)]]}.  Llama con hablar(i, accion, cuerpo).
-    # ServicioNoDisponible -> 'SIN_RESPUESTA'.  Codigo 200 -> 'OK'.  Cualquier otro codigo -> 'RECHAZO'.
-    raise NotImplementedError('TODO: completa esta funcion')
+    servicio = CFG['pasos'][n]['servicio']
+    recurso = s['recursos'][min(n, 2)]
+    cuerpo = {CAMPO_OP: s['op'], CAMPO_REC: [recurso]}
+    try:
+        codigo, _ = hablar(servicio, accion, cuerpo)
+    except ServicioNoDisponible:
+        return 'SIN_RESPUESTA'
+    return 'OK' if codigo == 200 else 'RECHAZO'
 
 
 def correr_saga(s):
     """Lleva la saga hasta un estado final. Tambien sirve para RETOMAR una saga a medias (ver recuperar):
     no repitas los pasos que ya estan OK, y si ya hay un fallo registrado (s['fallo']) sigue con la compensacion."""
-    # FASE 1 (solo si s['fallo'] es None): recorre los pasos en orden; salta los que ya estan 'OK'.
-    # Antes de cada paso registra {'tipo': 'paso_intento', ...}. Intentos: el ultimo paso
-    # (reintentable) hasta CFG['reintentos_final'] veces con time.sleep(CFG['espera_reintento']);
-    # los demas, uno solo. Si da 'OK': marca el paso OK y registra 'paso_ok'.
-    # Si falla un paso reintentable: estado COMPLETADA_SIN_NOTIFICAR y termina.
-    # Si falla otro: guarda s['fallo']=n, s['incierto']=(resultado == 'SIN_RESPUESTA'), s['motivo'],
-    # registra 'paso_fallo' (con 'paso', 'motivo' e 'incierto') y pasa a la fase 2.
-    # Si todos dan OK: estado COMPLETADA.
-    # FASE 2 (compensacion): desde el paso fallado hacia atras, compensa (accion = pasos[n]['compensa'])
-    # los pasos que estan OK, y tambien el fallado si s['incierto']. Cada compensacion se reintenta
-    # (CFG['reintentos_comp'], con espera) hasta 'OK'; luego marca 'COMPENSADO' y registra 'comp_ok'.
-    # Estado final: RECHAZADA si fallo el paso 0, COMPENSADA en otro caso.
-    # AL TERMINAR: s['estado'] = el estado final y registra {'tipo': 'fin', 'op': ..., 'estado': ...}.
-    raise NotImplementedError('TODO: completa esta funcion')
+    pasos = CFG['pasos']
+    op = s['op']
+
+    # FASE 1: ejecucion hacia adelante (solo si no existe un fallo previo registrado)
+    if s['fallo'] is None:
+        for n, paso in enumerate(pasos):
+            if s['pasos'][n]['estado'] == 'OK':
+                continue
+            registrar({'tipo': 'paso_intento', 'op': op, 'paso': n, 'nombre': paso['nombre']})
+            intentos = CFG['reintentos_final'] if paso.get('reintentable') else 1
+            resultado = 'SIN_RESPUESTA'
+            for intento in range(intentos):
+                resultado = llamar_paso(s, n, paso['accion'])
+                if resultado == 'OK':
+                    break
+                if intento + 1 < intentos:
+                    time.sleep(CFG['espera_reintento'])
+            if resultado == 'OK':
+                s['pasos'][n]['estado'] = 'OK'
+                registrar({'tipo': 'paso_ok', 'op': op, 'paso': n, 'nombre': paso['nombre']})
+                continue
+            if paso.get('reintentable'):
+                s['pasos'][n]['estado'] = 'FALLO'
+                s['motivo'] = '%s: %s' % (paso['nombre'], resultado)
+                s['estado'] = 'COMPLETADA_SIN_NOTIFICAR'
+                registrar({'tipo': 'fin', 'op': op, 'estado': s['estado']})
+                return
+            s['pasos'][n]['estado'] = 'FALLO'
+            s['fallo'] = n
+            s['incierto'] = (resultado == 'SIN_RESPUESTA')
+            s['motivo'] = '%s: %s' % (paso['nombre'], resultado)
+            registrar({
+                'tipo': 'paso_fallo',
+                'op': op,
+                'paso': n,
+                'nombre': paso['nombre'],
+                'motivo': s['motivo'],
+                'incierto': s['incierto'],
+            })
+            break
+        else:
+            s['estado'] = 'COMPLETADA'
+            registrar({'tipo': 'fin', 'op': op, 'estado': s['estado']})
+            return
+
+    # FASE 2: compensacion en orden inverso desde el paso fallado hasta el paso 0
+    for n in range(s['fallo'], -1, -1):
+        paso = pasos[n]
+        accion_comp = paso.get('compensa')
+        if not accion_comp:
+            continue
+        estado_paso = s['pasos'][n]['estado']
+        debe_compensar = (
+            estado_paso == 'OK'
+            or (n == s['fallo'] and s['incierto'] and estado_paso != 'COMPENSADO')
+        )
+        if not debe_compensar:
+            continue
+        for intento in range(CFG['reintentos_comp']):
+            if llamar_paso(s, n, accion_comp) == 'OK':
+                s['pasos'][n]['estado'] = 'COMPENSADO'
+                registrar({'tipo': 'comp_ok', 'op': op, 'paso': n, 'nombre': paso['nombre']})
+                break
+            if intento + 1 < CFG['reintentos_comp']:
+                time.sleep(CFG['espera_reintento'])
+
+    s['estado'] = 'RECHAZADA' if s['fallo'] == 0 else 'COMPENSADA'
+    registrar({'tipo': 'fin', 'op': op, 'estado': s['estado']})
 
 
 def recuperar():
