@@ -18,7 +18,25 @@ app = App(S['id'])
 almacen = Almacen(S['bd'], S['id'])
 
 
+def _sin_duplicados(lista):
+    """Devuelve una lista sin elementos repetidos, manteniendo el orden."""
+    resultado = []
+    for elemento in lista:
+        if elemento not in resultado:
+            resultado.append(elemento)
+    return resultado
+
+
+def _recursos_de(registro):
+    """Saca la lista de recursos de un registro; si no es lista, devuelve []."""
+    recursos = registro.get('recursos', [])
+    if isinstance(recursos, list):
+        return recursos
+    return []
+
+
 def _id_valido(op):
+    # El id tiene que ser un texto con algo adentro.
     return isinstance(op, str) and op.strip() != ''
 
 
@@ -28,8 +46,8 @@ def _recursos_validos(recursos):
     for r in recursos:
         if not isinstance(r, str) or r.strip() == '':
             return False
-    # no permite duplicados
-    return len(set(recursos)) == len(recursos)
+    # Acepta 1 o 2 recursos, todos textos y sin repetir.
+    return len(_sin_duplicados(recursos)) == len(recursos)
 
 
 def reservar(op, recursos):
@@ -39,8 +57,8 @@ def reservar(op, recursos):
         return error(400, 'solicitud_invalida', 'id_cirugia o recursos invalidos')
 
     # Quita duplicados por seguridad y usa lista limpia para operar.
-    recursos_limpios = list(dict.fromkeys(recursos))
-    claves = list(recursos_limpios) + ['op:' + op]
+    recursos_limpios = _sin_duplicados(recursos)
+    claves = recursos_limpios + ['op:' + op]
 
     def trabajo():
         actual = almacen.leer_op(op)
@@ -52,15 +70,17 @@ def reservar(op, recursos):
                 # Idempotencia: no se vuelven a descontar cupos.
                 return 200, {'estado': 'RESERVADO'}
 
-        # Verifica cupo de todos antes de descontar (todo o nada).
+        # Verifica cupo de todos antes de descontar. Guardamos los valores para no leer dos veces.
+        cupos = {}
         for recurso in recursos_limpios:
             cupo = almacen.leer_cupo(recurso, S['capacidad'])
             if cupo < 1:
                 return error(409, 'sin_cupo', 'no hay cupo para ' + recurso)
+            cupos[recurso] = cupo
 
+        # Como ya tenemos los cupos, recién ahora descontamos.
         for recurso in recursos_limpios:
-            cupo = almacen.leer_cupo(recurso, S['capacidad'])
-            almacen.guardar_cupo(recurso, cupo - 1)
+            almacen.guardar_cupo(recurso, cupos[recurso] - 1)
 
         almacen.guardar_op(op, {'estado': 'RESERVADO', 'recursos': recursos_limpios})
         return 200, {'estado': 'RESERVADO'}
@@ -75,15 +95,22 @@ def liberar(op, recursos):
         return error(400, 'solicitud_invalida', 'id_cirugia invalido')
 
     recursos_lista = recursos if isinstance(recursos, list) else []
-    recursos_lista = [r for r in recursos_lista if isinstance(r, str) and r]
+    recursos_limpios = []
+    for r in recursos_lista:
+        if isinstance(r, str) and r != '':
+            recursos_limpios.append(r)
+    recursos_lista = recursos_limpios
 
-    # Leemos primero para conocer recursos reales y bloquearlos tambien.
-    previa = con_bloqueos(['op:' + op], lambda: almacen.leer_op(op))
+    # Leemos primero la operación para saber qué recursos hay que bloquear.
+    def leer_previa():
+        return almacen.leer_op(op)
+
+    previa = con_bloqueos(['op:' + op], leer_previa)
     reservados_previos = []
-    if previa and isinstance(previa.get('recursos'), list):
-        reservados_previos = previa.get('recursos')
+    if previa is not None:
+        reservados_previos = _recursos_de(previa)
 
-    claves = list(dict.fromkeys(recursos_lista + reservados_previos)) + ['op:' + op]
+    claves = _sin_duplicados(recursos_lista + reservados_previos) + ['op:' + op]
 
     def trabajo():
         actual = almacen.leer_op(op)
@@ -91,16 +118,15 @@ def liberar(op, recursos):
             # Si no existia ni en la lectura previa, la compensacion llego antes.
             # Si aparecio entre ambas lecturas, respetamos el estado actual.
             if previa is None:
-                almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': list(dict.fromkeys(recursos_lista))})
+                almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': _sin_duplicados(recursos_lista)})
                 return 200, {'estado': 'LIBERADO'}
             actual = previa
 
         estado = actual.get('estado')
-        recursos_op = actual.get('recursos', [])
-        if not isinstance(recursos_op, list):
-            recursos_op = []
+        recursos_op = _recursos_de(actual)
 
         if estado == 'LIBERADO':
+            # Liberar dos veces no devuelve el cupo dos veces.
             return 200, {'estado': 'LIBERADO'}
 
         if estado in ('EMITIDO', 'NOTIFICADO'):
@@ -135,14 +161,12 @@ def emitir(op, recursos):
             return 200, {'estado': 'EMITIDO'}
 
         estado = actual.get('estado')
-        recursos_op = actual.get('recursos', [])
-        if not isinstance(recursos_op, list):
-            recursos_op = []
+        recursos_op = _recursos_de(actual)
 
         if estado == 'LIBERADO':
             return error(409, 'op_liberada', 'la operacion ya fue liberada')
         if estado in ('EMITIDO', 'NOTIFICADO'):
-            # Idempotente: ya paso el pivote.
+            # El pivote se marca una sola vez; reintentarlo no hace daño.
             return 200, {'estado': 'EMITIDO'}
 
         almacen.guardar_op(op, {'estado': 'EMITIDO', 'recursos': recursos_op})
@@ -164,11 +188,10 @@ def notificar(op, recursos):
             almacen.guardar_op(op, {'estado': 'NOTIFICADO', 'recursos': recursos_op})
             return 200, {'estado': 'NOTIFICADO'}
 
-        recursos_op = actual.get('recursos', [])
-        if not isinstance(recursos_op, list):
-            recursos_op = []
+        recursos_op = _recursos_de(actual)
 
         if actual.get('estado') == 'NOTIFICADO':
+            # Reintentar el aviso no cambia el resultado.
             return 200, {'estado': 'NOTIFICADO'}
 
         almacen.guardar_op(op, {'estado': 'NOTIFICADO', 'recursos': recursos_op})
@@ -178,6 +201,7 @@ def notificar(op, recursos):
 
 
 # ------------------------------------------------------------------ lo de abajo ya viene resuelto
+# Engancha cada acción a su ruta POST.
 def _registrar(accion, funcion):
     @app.post(ruta(I, accion))
     def manejador(s):
