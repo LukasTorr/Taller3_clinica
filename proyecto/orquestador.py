@@ -29,11 +29,13 @@ SEQ = 0 # ultimo numero de secuencia usado
 CERROJO = threading.RLock() # protege SEQ, EVENTOS, la bitacora y los envios por WebSocket
  
 def nueva_saga(op, solicitante, recursos):
+    # Estado inicial de una saga.
     return {'op': op, 'solicitante': solicitante, 'recursos': recursos, 'estado': 'EN_CURSO',
             'fallo': None, 'incierto': False, 'motivo': None,
             'pasos': [{'nombre': p['nombre'], 'estado': 'PENDIENTE'} for p in CFG['pasos']]}
  
 def resumen(s):
+    # Versión corta de la saga para responder por HTTP o WebSocket.
     return {'op': s['op'], 'estado': s['estado'], 'motivo': s['motivo'],
             'pasos': [{'nombre': p['nombre'], 'estado': p['estado']} for p in s['pasos']]}
  
@@ -66,10 +68,10 @@ def registrar(evento):
  
 def difundir(entrada):
     """Manda el evento a todas las pantallas conectadas por WebSocket."""
-    # Solo a las pantallas ya "listas": a las que todavia estan recibiendo su estado inicial
-    # (ver al_conectar) se lo entrega al_conectar, y mandarselo aqui lo duplicaria o lo adelantaria.
+    # Solo a las pantallas que ya recibieron su estado inicial.
     for conexion in app.conexiones():
-        if getattr(conexion, 'lista', False):
+        # 'lista' se pone en al_conectar; si todavía no está, la pantalla aún no está pronta.
+        if hasattr(conexion, 'lista') and conexion.lista:
             conexion.enviar(entrada)
  
 def _entero(valor):
@@ -96,7 +98,11 @@ def llamar_paso(s, n, accion):
     """Ejecuta la accion ('reservar', 'liberar', 'emitir' o 'notificar') del paso n de la saga s.
     Devuelve 'OK', 'RECHAZO' o 'SIN_RESPUESTA' segun las reglas de arriba."""
     servicio = CFG['pasos'][n]['servicio']
-    recurso = s['recursos'][min(n, 2)]
+    # Los pasos del pivote y del aviso usan el último recurso de la lista.
+    if n < len(s['recursos']):
+        recurso = s['recursos'][n]
+    else:
+        recurso = s['recursos'][-1]
     cuerpo = {CAMPO_OP: s['op'], CAMPO_REC: [recurso]}
     try:
         codigo, _ = hablar(servicio, accion, cuerpo)
@@ -147,7 +153,9 @@ def correr_saga(s):
                 'incierto': s['incierto'],
             })
             break
-        else:
+
+        # Si no se registró ningún fallo, todos los pasos quedaron OK.
+        if s['fallo'] is None:
             s['estado'] = 'COMPLETADA'
             registrar({'tipo': 'fin', 'op': op, 'estado': s['estado']})
             return
@@ -178,6 +186,7 @@ def correr_saga(s):
  
 def _aplicar(e):
     """Aplica un evento leido de la bitacora al estado en memoria (SAGAS)."""
+    # Actualiza SAGAS con un evento leído de la bitácora.
     tipo, op = e.get('tipo'), e.get('op')
     if tipo == 'inicio':
         SAGAS[op] = nueva_saga(op, e.get('solicitante'), e.get('recursos'))
@@ -233,12 +242,25 @@ def recuperar():
 def salud(s):
     return 200, {'servicio': 'orquestador', 'ok': True, 'sagas': len(SAGAS)}
  
+def _solicitud_valida(op, solicitante, recursos):
+    """True si la solicitud trae op y solicitante no vacíos, y 3 recursos de texto."""
+    if not isinstance(op, str) or op == '':
+        return False
+    if not isinstance(solicitante, str) or solicitante == '':
+        return False
+    if not isinstance(recursos, list) or len(recursos) != 3:
+        return False
+    for r in recursos:
+        if not isinstance(r, str) or r == '':
+            return False
+    return True
+
+
 @app.post('/sagas')
 def crear(s):
     c = s.cuerpo or {}
     op, sol, rec = c.get(CAMPO_OP), c.get(CAMPO_SOL), c.get(CAMPO_REC)
-    if not (isinstance(op, str) and op and isinstance(sol, str) and sol and isinstance(rec, list)
-            and len(rec) == 3 and all(isinstance(r, str) and r for r in rec)):
+    if not _solicitud_valida(op, sol, rec):
         return error(400, 'solicitud_invalida', 'se necesita %s, %s y %s (lista de 3)' % (CAMPO_OP, CAMPO_SOL, CAMPO_REC))
     with CERROJO:
         if op in SAGAS: # mismo id: es la misma solicitud, no se repite
@@ -251,8 +273,11 @@ def crear(s):
  
 @app.get('/sagas/<op>')
 def ver(s):
+    # Busca la saga y responde 404 si no existe.
     saga = SAGAS.get(s.parametros['op'])
-    return (200, resumen(saga)) if saga else error(404, 'saga_no_existe', 'no existe esa operacion')
+    if saga is None:
+        return error(404, 'saga_no_existe', 'no existe esa operacion')
+    return 200, resumen(saga)
  
 @app.get('/sagas')
 def listar(s):
