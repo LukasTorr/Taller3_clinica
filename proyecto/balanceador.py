@@ -12,14 +12,13 @@ from mini import App, ServicioNoDisponible, error, llamar_servicio
 app = App('balanceador')
 INSTANCIAS = ['http://127.0.0.1:%d' % CFG['puertos'][k] for k in ('gateway', 'gateway2')]
 ACTIVA = {u: True for u in INSTANCIAS}
-_m = threading.Lock()
+_m = threading.Lock()   # protege ACTIVA y _turno
 _turno = [0]
 
 
 def siguiente():
     """Devuelve la URL de la proxima instancia ACTIVA en orden round robin, o None si no hay ninguna."""
-    # Dentro de _m: desde _turno[0] busca la proxima url de INSTANCIAS con ACTIVA[url] verdadera;
-    # avanza _turno[0] a la posicion siguiente a la elegida y devuelve la url. Si ninguna esta activa, None.
+    # Busca, desde el último turno, la primera instancia activa (round robin).
     with _m:
         n = len(INSTANCIAS)
         for k in range(n):
@@ -34,9 +33,7 @@ def siguiente():
 def reenviar(metodo, ruta, cuerpo, clave):
     """Manda la solicitud a una instancia (llamar_servicio con el encabezado X-Clave). Si la instancia no responde
     (ServicioNoDisponible) la marca inactiva y prueba con la siguiente. Si ninguna responde: error 503."""
-    # Repite hasta len(INSTANCIAS) veces: u = siguiente(); si es None sal del ciclo; intenta
-    # llamar_servicio(u + ruta, metodo, cuerpo, 8, {'X-Clave': clave}) y devuelve (codigo, datos);
-    # ante ServicioNoDisponible pon ACTIVA[u] = False (con _m) y sigue. Al final devuelve error(503, 'sin_instancias', ...).
+    # Si una instancia no responde, la marcamos caída y probamos la siguiente.
     for _ in range(len(INSTANCIAS)):
         u = siguiente()
         if u is None:
@@ -52,11 +49,13 @@ def reenviar(metodo, ruta, cuerpo, clave):
 
 def vigilar():
     """Hilo de fondo: cada 1 s revisa las instancias INACTIVAS (GET /salud) y reactiva las que responden 200."""
-    # Ciclo infinito: para cada url inactiva intenta llamar_servicio(u + '/salud', 'GET', None, 1);
-    # si devuelve 200 pon ACTIVA[u] = True (con _m); ServicioNoDisponible se ignora. Luego time.sleep(1).
+    # Cada segundo revisa las caídas y las reactiva si /salud contesta 200.
     while True:
         with _m:
-            caidas = [u for u in INSTANCIAS if not ACTIVA[u]]
+            caidas = []
+            for u in INSTANCIAS:
+                if not ACTIVA[u]:
+                    caidas.append(u)
         for u in caidas:
             try:
                 codigo, _ = llamar_servicio(u + '/salud', 'GET', None, 1)
