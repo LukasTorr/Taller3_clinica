@@ -18,46 +18,163 @@ app = App(S['id'])
 almacen = Almacen(S['bd'], S['id'])
 
 
+def _id_valido(op):
+    return isinstance(op, str) and op.strip() != ''
+
+
+def _recursos_validos(recursos):
+    if not isinstance(recursos, list) or not (1 <= len(recursos) <= 2):
+        return False
+    for r in recursos:
+        if not isinstance(r, str) or r.strip() == '':
+            return False
+    # no permite duplicados
+    return len(set(recursos)) == len(recursos)
+
+
 def reservar(op, recursos):
     """Reserva 1 cupo de CADA recurso de la lista, todo o nada. recursos: lista de 1 o 2 nombres.
     Respuestas:  200 {'estado': 'RESERVADO'}  |  409 sin_cupo  |  409 op_liberada"""
-    # Lee el registro de la operacion (almacen.leer_op). Si ya existe, responde lo mismo que antes
-    # (idempotencia): RESERVADO/EMITIDO/NOTIFICADO -> 200 con ese estado; LIBERADO -> 409 op_liberada;
-    # RECHAZADO -> 409 sin_cupo.  Una operacion se procesa UNA sola vez aunque llegue repetida.
-    # Si no existe: lee el cupo de cada recurso (almacen.leer_cupo(recurso, S['capacidad'])).
-    # Si alguno esta en 0 -> guarda la operacion como RECHAZADO y responde 409 sin_cupo.
-    # Si todos tienen cupo -> baja 1 a cada uno (guardar_cupo), guarda RESERVADO con la lista
-    # de recursos y responde 200.   TODO eso debe ocurrir dentro de con_bloqueos(...) con una clave
-    # por recurso y una por operacion, para que dos peticiones no se pisen entre el leer y el guardar.
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op) or not _recursos_validos(recursos):
+        return error(400, 'solicitud_invalida', 'id_cirugia o recursos invalidos')
+
+    # Quita duplicados por seguridad y usa lista limpia para operar.
+    recursos_limpios = list(dict.fromkeys(recursos))
+    claves = list(recursos_limpios) + ['op:' + op]
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is not None:
+            estado = actual.get('estado')
+            if estado == 'LIBERADO':
+                return error(409, 'op_liberada', 'la operacion ya fue liberada')
+            if estado in ('RESERVADO', 'EMITIDO', 'NOTIFICADO'):
+                # Idempotencia: no se vuelven a descontar cupos.
+                return 200, {'estado': 'RESERVADO'}
+
+        # Verifica cupo de todos antes de descontar (todo o nada).
+        for recurso in recursos_limpios:
+            cupo = almacen.leer_cupo(recurso, S['capacidad'])
+            if cupo < 1:
+                return error(409, 'sin_cupo', 'no hay cupo para ' + recurso)
+
+        for recurso in recursos_limpios:
+            cupo = almacen.leer_cupo(recurso, S['capacidad'])
+            almacen.guardar_cupo(recurso, cupo - 1)
+
+        almacen.guardar_op(op, {'estado': 'RESERVADO', 'recursos': recursos_limpios})
+        return 200, {'estado': 'RESERVADO'}
+
+    return con_bloqueos(claves, trabajo)
 
 
 def liberar(op, recursos):
     """Compensacion de reservar: devuelve los cupos. Debe poder repetirse sin efecto extra.
     Respuestas:  200 {'estado': 'LIBERADO'}  |  409 no_compensable (si ya se emitio)"""
-    # Si la operacion NO existe: guarda LIBERADO (asi un reservar tardio de esa misma operacion
-    # se rechaza) y responde 200.  Si esta RESERVADO: suma 1 a cada recurso que reservo, guarda
-    # LIBERADO y responde 200.  Si ya esta LIBERADO o RECHAZADO: responde 200 sin hacer nada mas.
-    # Si esta EMITIDO o NOTIFICADO: responde 409 no_compensable.
-    # Usa con_bloqueos con las mismas claves que reservar (la operacion y sus recursos).
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op):
+        return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+
+    recursos_lista = recursos if isinstance(recursos, list) else []
+    recursos_lista = [r for r in recursos_lista if isinstance(r, str) and r]
+
+    # Leemos primero para conocer recursos reales y bloquearlos tambien.
+    previa = con_bloqueos(['op:' + op], lambda: almacen.leer_op(op))
+    reservados_previos = []
+    if previa and isinstance(previa.get('recursos'), list):
+        reservados_previos = previa.get('recursos')
+
+    claves = list(dict.fromkeys(recursos_lista + reservados_previos)) + ['op:' + op]
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is None:
+            # Si no existia ni en la lectura previa, la compensacion llego antes.
+            # Si aparecio entre ambas lecturas, respetamos el estado actual.
+            if previa is None:
+                almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': list(dict.fromkeys(recursos_lista))})
+                return 200, {'estado': 'LIBERADO'}
+            actual = previa
+
+        estado = actual.get('estado')
+        recursos_op = actual.get('recursos', [])
+        if not isinstance(recursos_op, list):
+            recursos_op = []
+
+        if estado == 'LIBERADO':
+            return 200, {'estado': 'LIBERADO'}
+
+        if estado in ('EMITIDO', 'NOTIFICADO'):
+            return error(409, 'no_compensable', 'la operacion ya no se puede compensar')
+
+        if estado == 'RESERVADO':
+            # Devuelve cupo solo una vez y marca liberado.
+            for recurso in recursos_op:
+                cupo = almacen.leer_cupo(recurso, S['capacidad'])
+                almacen.guardar_cupo(recurso, cupo + 1)
+            almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': recursos_op})
+            return 200, {'estado': 'LIBERADO'}
+
+        # Estado desconocido: se deja liberado para no bloquear compensacion.
+        almacen.guardar_op(op, {'estado': 'LIBERADO', 'recursos': recursos_op})
+        return 200, {'estado': 'LIBERADO'}
+
+    return con_bloqueos(claves, trabajo)
 
 
 def emitir(op, recursos):
     """Paso pivote: despues de esto NO hay vuelta atras. Idempotente.
     Respuestas:  200 {'estado': 'EMITIDO'}  |  409 op_liberada (si ya se habia liberado)"""
-    # Dentro de con_bloqueos(['op:' + op], ...): si la operacion esta LIBERADA responde 409 op_liberada;
-    # si ya esta EMITIDO o NOTIFICADO responde 200 {'estado': 'EMITIDO'} sin tocar nada;
-    # en otro caso la guarda como EMITIDO y responde 200.
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op):
+        return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is None:
+            recursos_op = recursos if isinstance(recursos, list) else []
+            almacen.guardar_op(op, {'estado': 'EMITIDO', 'recursos': recursos_op})
+            return 200, {'estado': 'EMITIDO'}
+
+        estado = actual.get('estado')
+        recursos_op = actual.get('recursos', [])
+        if not isinstance(recursos_op, list):
+            recursos_op = []
+
+        if estado == 'LIBERADO':
+            return error(409, 'op_liberada', 'la operacion ya fue liberada')
+        if estado in ('EMITIDO', 'NOTIFICADO'):
+            # Idempotente: ya paso el pivote.
+            return 200, {'estado': 'EMITIDO'}
+
+        almacen.guardar_op(op, {'estado': 'EMITIDO', 'recursos': recursos_op})
+        return 200, {'estado': 'EMITIDO'}
+
+    return con_bloqueos(['op:' + op], trabajo)
 
 
 def notificar(op, recursos):
     """Ultimo paso: avisar. Se puede reintentar todas las veces que haga falta (idempotente).
     Respuesta:  200 {'estado': 'NOTIFICADO'}"""
-    # Dentro de con_bloqueos(['op:' + op], ...): guarda la operacion como NOTIFICADO (conserva sus
-    # recursos) y responde 200 {'estado': 'NOTIFICADO'}. Si ya estaba NOTIFICADO no cambia nada.
-    raise NotImplementedError('TODO: completa esta funcion')
+    if not _id_valido(op):
+        return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+
+    def trabajo():
+        actual = almacen.leer_op(op)
+        if actual is None:
+            recursos_op = recursos if isinstance(recursos, list) else []
+            almacen.guardar_op(op, {'estado': 'NOTIFICADO', 'recursos': recursos_op})
+            return 200, {'estado': 'NOTIFICADO'}
+
+        recursos_op = actual.get('recursos', [])
+        if not isinstance(recursos_op, list):
+            recursos_op = []
+
+        if actual.get('estado') == 'NOTIFICADO':
+            return 200, {'estado': 'NOTIFICADO'}
+
+        almacen.guardar_op(op, {'estado': 'NOTIFICADO', 'recursos': recursos_op})
+        return 200, {'estado': 'NOTIFICADO'}
+
+    return con_bloqueos(['op:' + op], trabajo)
 
 
 # ------------------------------------------------------------------ lo de abajo ya viene resuelto
@@ -66,14 +183,15 @@ def _registrar(accion, funcion):
     def manejador(s):
         c = s.cuerpo or {}
         op, recursos = c.get(CAMPO_OP), c.get(CAMPO_REC)
-        if not isinstance(op, str) or not op:
-            return error(400, 'falta_' + CAMPO_OP, 'falta el campo ' + CAMPO_OP)
-        if accion == 'reservar' and (not isinstance(recursos, list) or not 1 <= len(recursos) <= 2
-                                     or len(set(recursos)) != len(recursos)
-                                     or not all(isinstance(r, str) and r for r in recursos)):
-            return error(400, 'recursos_invalidos', CAMPO_REC + ' debe ser una lista de 1 o 2 nombres distintos')
-        if not isinstance(recursos, list):
-            recursos = []
+        if accion == 'reservar':
+            # Validacion base pedida para apartar.
+            if not _id_valido(op) or not _recursos_validos(recursos):
+                return error(400, 'solicitud_invalida', 'id_cirugia o recursos invalidos')
+        else:
+            if not _id_valido(op):
+                return error(400, 'solicitud_invalida', 'id_cirugia invalido')
+            if not isinstance(recursos, list):
+                recursos = []
         codigo, cuerpo = funcion(op, recursos)
         return codigo, cuerpo
 
