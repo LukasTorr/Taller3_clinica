@@ -10,6 +10,7 @@ _maestro = threading.Lock()   # protege el diccionario _candados mientras se cre
 
 
 def _candado(clave):
+    """Devuelve el candado de una clave; si no existe, lo crea una sola vez."""
     with _maestro:
         if clave not in _candados:
             _candados[clave] = threading.Lock()
@@ -19,8 +20,9 @@ def _candado(clave):
 def con_bloqueos(claves, funcion):
     """Toma TODAS las claves de la lista y recien ahi ejecuta funcion(). Devuelve lo que ella devuelva.
     Dos llamadas con claves en distinto orden no deben quedarse trabadas entre si."""
-    # Orden fijo para evitar interbloqueos entre peticiones cruzadas.
-    orden = sorted(set(claves))
+    # Sacamos repetidas y ordenamos: así dos operaciones cruzadas piden los candados en el mismo orden.
+    orden = list(set(claves))
+    orden.sort()
     tomados = []
     for clave in orden:
         candado = _candado(clave)
