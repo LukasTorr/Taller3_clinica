@@ -32,8 +32,9 @@ def cuerpo_valido(cuerpo):
     recursos = cuerpo.get(CAMPO_REC)
     if not isinstance(recursos, list) or len(recursos) != 3:
         return False
-    if not all(_texto_no_vacio(r) for r in recursos):
-        return False
+    for r in recursos:
+        if not _texto_no_vacio(r):
+            return False
     if CAMPO_OP in cuerpo and not _texto_no_vacio(cuerpo[CAMPO_OP]):
         return False
     return True
@@ -41,9 +42,8 @@ def cuerpo_valido(cuerpo):
 
 def reenviar(metodo, ruta, cuerpo=None):
     """Llama al orquestador y devuelve (codigo, cuerpo). Si el orquestador no responde: 502."""
-    # Usa llamar_servicio(URL_ORQUESTADOR + ruta, metodo, cuerpo). Si lanza ServicioNoDisponible
-    # responde error(502, 'orquestador_no_disponible', ...). Agrega a la respuesta (si es dict)
-    # el campo 'instancia' con PUERTO (asi se ve cual gateway atendio).
+    # Le pasamos la solicitud al orquestador. Si no responde, devolvemos 502.
+    # Al resultado le agregamos el puerto para saber qué gateway atendió.
     try:
         codigo, datos = llamar_servicio(URL_ORQUESTADOR + ruta, metodo, cuerpo)
     except ServicioNoDisponible as e:
@@ -61,17 +61,20 @@ def salud(s):
 
 @app.post('/solicitudes')
 def crear(s):
+    # Valida la clave y el cuerpo, y genera un id de cirugía si no vino.
     if not clave_valida(s):
         return error(401, 'clave_invalida', 'falta o es incorrecto el encabezado X-Clave')
     if not cuerpo_valido(s.cuerpo):
         return error(400, 'solicitud_invalida', 'se necesita %s y %s (lista de 3)' % (CAMPO_SOL, CAMPO_REC))
     cuerpo = dict(s.cuerpo)
-    cuerpo.setdefault(CAMPO_OP, 'op-' + uuid.uuid4().hex[:10])
+    if CAMPO_OP not in cuerpo:
+        cuerpo[CAMPO_OP] = 'op-' + uuid.uuid4().hex[:10]
     return reenviar('POST', '/sagas', cuerpo)
 
 
 @app.get('/solicitudes/<op>')
 def ver(s):
+    # Pide al orquestador el estado de esa cirugía.
     if not clave_valida(s):
         return error(401, 'clave_invalida', 'falta o es incorrecto el encabezado X-Clave')
     return reenviar('GET', '/sagas/' + s.parametros['op'])
